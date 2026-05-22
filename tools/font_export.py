@@ -1,13 +1,15 @@
 from PIL import Image, ImageFont, ImageDraw
 import sys
 import os
+from pathlib import Path
 
-TTF_PATH = "FZCHAOZYTJW.TTF"
+ROOT = Path(__file__).resolve().parent.parent
+TTF_PATH = str(ROOT / "assets" / "fonts" / "FZCHAOZYTJW.TTF")
 FONT_SIZE = 16
 # Missing characters: W, i, F, M, Q, T, O, K, f, a, l
 # Also included common ones just in case: ' ' (space)
 TARGET_CHARS = "WiFMQTTOKfail"
-OUTPUT_FILE = "font_supplement.txt"
+OUTPUT_FILE = str(ROOT / "font_supplement.txt")
 
 def glyph_to_bitmap(char):
     # Create an image of the character

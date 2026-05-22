@@ -53,11 +53,17 @@ def png_to_1bit_bin(png_path, bin_path, size=64):
         f.write(data)
 
 def main():
-    base = Path(__file__).parent
-    icon_dir = base / "icon"
-    out_dir = base / "icons_bin"
+    root = Path(__file__).resolve().parent.parent
+    asset_dir = root / "assets"
+    icon_dir = root / "icon"
+    out_dir = root / "data" / "icons_bin"
     out_dir.mkdir(exist_ok=True)
     size = 64
+    size_custom = 96
+    for name in ["1.png", "2.png", "z1.png", "z2.png", "y1.png"]:
+        p = asset_dir / "debug" / name
+        if p.exists():
+            png_to_1bit_bin(p, out_dir / (Path(name).stem + ".bin"), size_custom)
     # Prefer existing PNGs first
     for png in icon_dir.glob("*.png"):
         name = png.stem

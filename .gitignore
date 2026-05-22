@@ -1,9 +1,9 @@
-data/conf.json
-build/
-*.bin
+/build/
+/.theia/
+/.tmp-waveshare/
+/data/conf.json
 *.elf
 *.map
-.vscode/
+/.vscode/
 .DS_Store
 Thumbs.db
-

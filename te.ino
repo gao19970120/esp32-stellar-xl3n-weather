@@ -1,8 +1,8 @@
 /* 包含文件 ------------------------------------------------------------------*/
 #include "DEV_Config.h"
 #include "EPD.h"
-#include "EPD_GDEH042Z96.h"
 #include "GUI_Paint.h"
+#include "ssd1680_native.h"
 #include "imagedata.h"
 #include "fonts.h"
 #include "font_new_cn.h"
@@ -24,20 +24,24 @@
 #include <memory>
 #include <new>
 #include <vector>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
 
 // 解压 Gzip 数据的辅助函数
 bool gzip_decode(uint8_t* input, size_t inputLen, String &output) {
+    printf("gzip start. Free Heap: %u\r\n", ESP.getFreeHeap());
     tinfl_decompressor* inflator = (tinfl_decompressor*)malloc(sizeof(tinfl_decompressor));
     if (!inflator) {
-        printf("Failed to allocate inflator\r\n");
+        printf("Failed to allocate inflator. Free Heap: %u\r\n", ESP.getFreeHeap());
         return false;
     }
     tinfl_init(inflator);
 
-    const size_t MAX_OUT = 48000; // 增加缓冲区以容纳较大的预报数据
+    const size_t MAX_OUT = 24576; // 减小缓冲区以节省内存 (原 48000)
     uint8_t* outBuf = (uint8_t*)malloc(MAX_OUT);
     if (!outBuf) {
-        printf("miniz malloc failed\r\n");
+        printf("miniz malloc failed. Need %u, Free %u\r\n", MAX_OUT, ESP.getFreeHeap());
         free(inflator);
         return false;
     }
@@ -68,12 +72,50 @@ bool gzip_decode(uint8_t* input, size_t inputLen, String &output) {
 }
 
 // I2C 引脚
-#define PIN_I2C_SDA 21
-#define PIN_I2C_SCL 22
+#define PIN_I2C_SDA 5
+#define PIN_I2C_SCL 4
 #define SHT4X_I2C_ADDR 0x44
 
 UBYTE *BlackImage = NULL;
-UBYTE *RedImage = NULL;
+UBYTE *PrevBlackImage = NULL;
+
+// 按键
+#define BUTTON_PIN 15
+const unsigned long BTN_DEBOUNCE_MS = 10;
+const unsigned long BTN_DBLCLICK_MS = 500;
+const unsigned long BTN_LONG2_MS = 2000;
+const unsigned long BTN_MINPRESS_MS = 15;
+ 
+const unsigned long BTN_REFRESH_MIN_MS = 20000;
+int btnStableState = HIGH;
+int btnLastStableState = HIGH;
+unsigned long btnLastChangeMs = 0;
+bool btnPressedActive = false;
+unsigned long btnPressedStartMs = 0;
+bool btnLong2Sent = false;
+bool btnClickPending = false;
+unsigned long btnClickPendingMs = 0;
+bool btnEventResetPending = false;
+unsigned long btnEventResetAtMs = 0;
+bool refreshInProgress = false;
+unsigned long lastEpdRefreshMs = 0;
+int btnEventSeq = 0;
+bool epdPanelInitialized = false;
+
+typedef struct {
+    int raw;
+    TickType_t tick;
+} BtnEdge;
+static QueueHandle_t btnQueue = NULL;
+static volatile int btnIsrLastRaw = HIGH;
+static void IRAM_ATTR onButtonChange();
+static void ButtonTask(void* pv);
+
+static inline void epdSpiBegin() {
+}
+
+static inline void epdSpiEnd() {
+}
 
 // 存储变量
 float last_indoor_temp = -999.0;
@@ -89,10 +131,11 @@ double indoorWeightTotalMs = 0;
 
 const float TEMP_UPDATE_THRESHOLD = 0.3f;
 const int HUMI_UPDATE_THRESHOLD = 2;
-const unsigned long SENSOR_SAMPLE_INTERVAL_MS = 2000;
 int lastDisplayMinute = -1;
 int lastNtpSyncYday = -1;
 int lastHaUpdateYday = -1;
+int toggleIcon = 1;
+unsigned long lastMinuteTickMs = 0;
 
 // 天气和 HA 数据
 struct DailyForecast {
@@ -135,6 +178,118 @@ static String strTrim(const String& s) {
     return s.substring(start, end + 1);
 }
 
+static bool mqttEnsureConnected(bool force);
+static void mqttPublishKV(const String& sub, const String& payload);
+static void mqttPublishButtonEvent(const char* payload, bool retained);
+static void mqttPublishButtonEventSeq(const char* kind);
+
+ 
+
+static void mqttPublishButtonEventSeq(const char* kind);
+
+// handleButton 已被 ButtonTask 取代，保留空定义或删除
+static void handleButton() {}
+
+static void IRAM_ATTR onButtonChange() {
+    if (!btnQueue) return;
+    BtnEdge e;
+    int r = digitalRead(BUTTON_PIN);
+    if (r != btnIsrLastRaw) {
+        btnIsrLastRaw = r;
+        e.raw = r;
+        e.tick = xTaskGetTickCountFromISR();
+        BaseType_t hpw = pdFALSE;
+        xQueueSendFromISR(btnQueue, &e, &hpw);
+        if (hpw == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
+
+static void ButtonTask(void* pv) {
+    for (;;) {
+        BtnEdge e;
+        bool got = (xQueueReceive(btnQueue, &e, 10 / portTICK_PERIOD_MS) == pdTRUE);
+        TickType_t nowTick = xTaskGetTickCount();
+        unsigned long now = (unsigned long)nowTick * portTICK_PERIOD_MS;
+        if (got) {
+            int raw = e.raw;
+            unsigned long e_ms = (unsigned long)e.tick * portTICK_PERIOD_MS;
+            if (raw != btnStableState && (e_ms - btnLastChangeMs) >= BTN_DEBOUNCE_MS) {
+                btnLastStableState = btnStableState;
+                btnStableState = raw;
+                btnLastChangeMs = e_ms;
+                if (btnStableState == LOW) {
+                    btnPressedActive = true;
+                    btnPressedStartMs = e_ms;
+                    btnLong2Sent = false;
+                } else {
+                    if (btnPressedActive) {
+                        btnPressedActive = false;
+                        unsigned long held = e_ms - btnPressedStartMs;
+                        if (btnLong2Sent) {
+                            btnClickPending = false;
+                        } else {
+                            if (held >= BTN_MINPRESS_MS) {
+                                if (btnClickPending && (e_ms - btnClickPendingMs) <= BTN_DBLCLICK_MS) {
+                                    btnClickPending = false;
+                                    mqttEnsureConnected(true);
+                                    mqttPublishButtonEventSeq("double");
+                                } else {
+                                    btnClickPending = true;
+                                    btnClickPendingMs = e_ms;
+                                }
+                            } else {
+                                btnClickPending = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (btnPressedActive) {
+            unsigned long held = now - btnPressedStartMs;
+            int cur = digitalRead(BUTTON_PIN);
+            if (!btnLong2Sent && held >= BTN_LONG2_MS) {
+                btnLong2Sent = true;
+                mqttEnsureConnected(true);
+                mqttPublishButtonEventSeq("long_2s");
+                btnClickPending = false;
+            }
+            // 释放回退：当前为HIGH且持续时间超过15ms（比防抖稍长，容忍按住时的微小接触不良）
+            if (cur == HIGH && (now - btnLastChangeMs) >= 15) {
+                btnLastStableState = btnStableState;
+                btnStableState = HIGH;
+                btnLastChangeMs = now;
+                btnPressedActive = false;
+                unsigned long held2 = now - btnPressedStartMs;
+                if (btnLong2Sent) {
+                    btnClickPending = false;
+                } else {
+                    if (held2 >= BTN_MINPRESS_MS) {
+                        if (btnClickPending && (now - btnClickPendingMs) <= BTN_DBLCLICK_MS) {
+                            btnClickPending = false;
+                            mqttEnsureConnected(true);
+                            mqttPublishButtonEventSeq("double");
+                        } else {
+                            btnClickPending = true;
+                            btnClickPendingMs = now;
+                        }
+                    } else {
+                        btnClickPending = false;
+                    }
+                }
+            }
+        }
+        if (btnClickPending && (now - btnClickPendingMs) > BTN_DBLCLICK_MS && !btnPressedActive) {
+            btnClickPending = false;
+            mqttEnsureConnected(true);
+            mqttPublishButtonEventSeq("single");
+        }
+        vTaskDelay(1);
+    }
+}
+
 static String normalizeWindDir(const String& s) {
     if (s.indexOf("无持续风向") >= 0) return "VAR";
     bool hasN = s.indexOf("北") >= 0;
@@ -169,6 +324,52 @@ static bool extractValueFromMultiline(const String& text, const String& key, Str
     if (lineEnd < 0) lineEnd = (int)text.length();
     out = strTrim(text.substring(colon + 1, lineEnd));
     return out.length() > 0;
+}
+
+static bool extractFirstInt(const String& s, int* out) {
+    int n = 0;
+    bool has = false;
+    for (size_t i = 0; i < s.length(); i++) {
+        char c = s.charAt(i);
+        if (c >= '0' && c <= '9') {
+            has = true;
+            n = n * 10 + (c - '0');
+        } else if (has) {
+            break;
+        }
+    }
+    if (has) { *out = n; return true; }
+    return false;
+}
+
+static bool extractFestivalDays(const String& s, int* out) {
+    if (s.indexOf("今天") >= 0 || s.indexOf("今日") >= 0) {
+        *out = 0;
+        return true;
+    }
+    return extractFirstInt(s, out);
+}
+
+static bool extractBirthdayDays(const String& s, int* out) {
+    if (s.indexOf("今天") >= 0 || s.indexOf("今日") >= 0) {
+        *out = 0;
+        return true;
+    }
+    return extractFirstInt(s, out);
+}
+
+static String extractNameByDigitsOrToday(const String& seg) {
+    int idxDigit = -1;
+    for (size_t i = 0; i < seg.length(); i++) {
+        char c = seg.charAt(i);
+        if (c >= '0' && c <= '9') { idxDigit = (int)i; break; }
+    }
+    if (idxDigit > 0) return strTrim(seg.substring(0, idxDigit));
+    String t = seg;
+    t.replace("今天", "");
+    t.replace("今日", "");
+    t.replace("距离", "");
+    return strTrim(t);
 }
 
 static bool httpGetBodyToString(HTTPClient& http, String& out) {
@@ -289,8 +490,11 @@ void loadConfig() {
     }
     File f = LittleFS.open("/conf.json", "r");
     if (!f) {
-        printf("conf.json not found\r\n");
-        return;
+        f = LittleFS.open("/data/conf.json", "r");
+        if (!f) {
+            printf("conf.json not found\r\n");
+            return;
+        }
     }
     String json = f.readString();
     f.close();
@@ -376,7 +580,8 @@ static bool mqttEnsureConnected(bool force = false) {
             if (lastMqttRetryMs != 0 && now - lastMqttRetryMs < MQTT_RETRY_INTERVAL_MS) return false;
         }
         lastMqttRetryMs = now;
-        mqttClient.setKeepAlive(30);
+        mqttClient.setKeepAlive(20);
+        mqttClient.setServer(CFG.mqtt_host.c_str(), CFG.mqtt_port);
         String cid = "esp32_epaper_" + String((uint32_t)ESP.getEfuseMac(), HEX);
         bool ok;
         if (CFG.mqtt_user.length() > 0) {
@@ -384,7 +589,12 @@ static bool mqttEnsureConnected(bool force = false) {
         } else {
             ok = mqttClient.connect(cid.c_str());
         }
-        if (!ok) return false;
+        if (!ok) {
+            printf("MQTT connect failed. host=%s port=%d state=%d\r\n", CFG.mqtt_host.c_str(), CFG.mqtt_port, mqttClient.state());
+            return false;
+        } else {
+            printf("MQTT connected. clientId=%s\r\n", cid.c_str());
+        }
     }
     return true;
 }
@@ -392,7 +602,42 @@ static bool mqttEnsureConnected(bool force = false) {
 static void mqttPublishKV(const String& sub, const String& payload) {
     if (CFG.mqtt_base.length() == 0) return;
     String t = CFG.mqtt_base + "/" + sub;
-    mqttClient.publish(t.c_str(), payload.c_str(), true);
+    if (mqttClient.connected()) {
+        bool ok = mqttClient.publish(t.c_str(), payload.c_str(), true);
+        if (!ok) {
+            printf("MQTT publish failed: %s\r\n", t.c_str());
+        }
+    }
+}
+
+static void mqttPublishButtonEvent(const char* payload, bool retained) {
+    if (CFG.mqtt_base.length() == 0) return;
+    String t = CFG.mqtt_base + "/button_event";
+    if (mqttClient.connected()) {
+        mqttClient.publish(t.c_str(), payload, retained);
+    }
+}
+static void mqttPublishButtonEventSeq(const char* kind) {
+    char buf[32];
+    int seq = btnEventSeq;
+    btnEventSeq = (btnEventSeq + 1) % 100;
+    snprintf(buf, sizeof(buf), "%s%d", kind, seq);
+    if (CFG.mqtt_base.length() > 0 && mqttClient.connected()) {
+        String t = CFG.mqtt_base + "/button_event";
+        mqttClient.publish(t.c_str(), buf, false);
+    }
+    printf("Button event: %s\r\n", buf);
+}
+static uint8_t sht4xCrc(const uint8_t *data, int len) {
+    uint8_t crc = 0xFF;
+    for (int i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            if (crc & 0x80) crc = (uint8_t)((crc << 1) ^ 0x31);
+            else crc = (uint8_t)(crc << 1);
+        }
+    }
+    return crc;
 }
 
 // 传感器读取
@@ -405,6 +650,8 @@ bool readSensor(float *temp, int *humi) {
     if (Wire.available() < 6) return false;
     uint8_t rx[6];
     for (int i = 0; i < 6; i++) rx[i] = Wire.read();
+    if (sht4xCrc(rx, 2) != rx[2]) return false;
+    if (sht4xCrc(rx + 3, 2) != rx[5]) return false;
     uint16_t t_ticks = (rx[0] << 8) | rx[1];
     uint16_t rh_ticks = (rx[3] << 8) | rx[4];
     *temp = -45 + 175 * ((float)t_ticks / 65535.0);
@@ -488,15 +735,334 @@ bool fetchHAData() {
         if (haData.lunar_date.length() == 0 && attrs.containsKey("lunar_date")) haData.lunar_date = attrs["lunar_date"].as<String>();
         if (haData.lunar_year.length() == 0 && attrs.containsKey("lunar_year")) haData.lunar_year = attrs["lunar_year"].as<String>();
 
-        String summary = "";
+        struct EventItem {
+            String name;
+            int days;
+            bool isBirthday;
+            String daysStr;
+        };
+        std::vector<EventItem> candidates;
+        int birthdayCount = 0;
+        
+        // Process Birthdays
         if (attrs.containsKey("生日") && attrs["生日"].is<JsonArray>()) {
             JsonArray birthdays = attrs["生日"].as<JsonArray>();
             for (JsonObject b : birthdays) {
-                String name = b["名称"].as<String>();
-                String daysStr = "";
-                if (b.containsKey("阳历天数")) daysStr = String(b["阳历天数"].as<int>());
-                else if (b.containsKey("阳历天数说明")) daysStr = b["阳历天数说明"].as<String>();
-                if (daysStr.length() > 0) summary += name + " 距离" + daysStr + "天  ";
+                int days = 999;
+                if (b.containsKey("阳历天数")) days = b["阳历天数"].as<int>();
+                else if (b.containsKey("阳历天数说明")) { int t; if (extractBirthdayDays(b["阳历天数说明"].as<String>(), &t)) days = t; }
+                
+                if (days <= 30) {
+                    EventItem item;
+                    item.name = b["名称"].as<String>();
+                    item.days = days;
+                    item.isBirthday = true;
+                    if (b.containsKey("阳历天数说明")) item.daysStr = b["阳历天数说明"].as<String>();
+                    else item.daysStr = String(days);
+                    candidates.push_back(item);
+                    birthdayCount++;
+                }
+            }
+        }
+
+        if (birthdayCount == 0 && attrs.containsKey("最近的生日")) {
+            JsonVariant vbirth = attrs["最近的生日"];
+            if (vbirth.is<JsonArray>()) {
+                JsonArray births = vbirth.as<JsonArray>();
+                for (JsonVariant bv : births) {
+                    if (bv.is<JsonObject>()) {
+                        JsonObject b = bv.as<JsonObject>();
+                        int days = 999;
+                        if (b.containsKey("阳历天数")) days = b["阳历天数"].as<int>();
+                        else if (b.containsKey("阳历天数说明")) { int t; if (extractBirthdayDays(b["阳历天数说明"].as<String>(), &t)) days = t; }
+                        if (days <= 30) {
+                            EventItem item;
+                            item.name = b.containsKey("名称") ? b["名称"].as<String>() : "";
+                            item.days = days;
+                            item.isBirthday = true;
+                            if (b.containsKey("阳历天数说明")) item.daysStr = b["阳历天数说明"].as<String>();
+                            else item.daysStr = String(days);
+                            candidates.push_back(item);
+                            birthdayCount++;
+                        }
+                    } else if (bv.is<const char*>() || bv.is<String>()) {
+                        String seg = bv.as<String>();
+                        seg.replace("　", " ");
+                        seg = strTrim(seg);
+                        int dval;
+                        if (extractBirthdayDays(seg, &dval)) {
+                            String name = extractNameByDigitsOrToday(seg);
+                            if (name.length() > 0 && dval <= 30) {
+                                EventItem item;
+                                item.name = name;
+                                item.days = dval;
+                                item.isBirthday = true;
+                                item.daysStr = String(dval);
+                                candidates.push_back(item);
+                                birthdayCount++;
+                            }
+                        }
+                    }
+                }
+            } else if (vbirth.is<const char*>() || vbirth.is<String>()) {
+                String t = vbirth.as<String>();
+                t.replace("　", " ");
+                int colon = t.indexOf(':');
+                if (colon < 0) colon = t.indexOf('：');
+                if (colon >= 0) t = t.substring(colon + 1);
+                t.replace("，", ",");
+                t.replace("、", ",");
+                int start = 0;
+                while (start < (int)t.length()) {
+                    int comma = t.indexOf(',', start);
+                    if (comma < 0) comma = (int)t.length();
+                    String seg = strTrim(t.substring(start, comma));
+                    if (seg.length() > 0) {
+                        int dval;
+                        if (extractBirthdayDays(seg, &dval)) {
+                            String name = extractNameByDigitsOrToday(seg);
+                            if (name.length() > 0 && dval <= 30) {
+                                EventItem item;
+                                item.name = name;
+                                item.days = dval;
+                                item.isBirthday = true;
+                                item.daysStr = String(dval);
+                                candidates.push_back(item);
+                                birthdayCount++;
+                            }
+                        }
+                    }
+                    start = comma + 1;
+                }
+            }
+        }
+        
+        // Process Festivals
+        if (attrs.containsKey("最近的节日")) {
+            JsonVariant vfest = attrs["最近的节日"];
+            if (vfest.is<JsonArray>()) {
+                JsonArray festivals = vfest.as<JsonArray>();
+                for (JsonVariant fv : festivals) {
+                    if (fv.is<JsonObject>()) {
+                        JsonObject f = fv.as<JsonObject>();
+                        int days = 999;
+                        if (f.containsKey("阳历天数")) days = f["阳历天数"].as<int>();
+                        else if (f.containsKey("距离天数")) days = f["距离天数"].as<int>();
+                        else if (f.containsKey("阳历天数说明")) { int t; if (extractFestivalDays(f["阳历天数说明"].as<String>(), &t)) days = t; }
+                        else if (f.containsKey("距离天数说明")) { int t; if (extractFestivalDays(f["距离天数说明"].as<String>(), &t)) days = t; }
+                        if (days <= 30) {
+                            EventItem item;
+                            item.name = f.containsKey("名称") ? f["名称"].as<String>() : "";
+                            item.days = days;
+                            item.isBirthday = false;
+                            if (f.containsKey("阳历天数说明")) item.daysStr = f["阳历天数说明"].as<String>();
+                            else item.daysStr = String(days);
+                            candidates.push_back(item);
+                        }
+                    } else if (fv.is<const char*>() || fv.is<String>()) {
+                        String seg = fv.as<String>();
+                        seg.replace("　", " ");
+                        seg = strTrim(seg);
+                        int dval;
+                        if (extractFestivalDays(seg, &dval)) {
+                            String name = extractNameByDigitsOrToday(seg);
+                            if (name.length() > 0 && dval <= 30) {
+                                EventItem item;
+                                item.name = name;
+                                item.days = dval;
+                                item.isBirthday = false;
+                                item.daysStr = String(dval);
+                                candidates.push_back(item);
+                            }
+                        }
+                    }
+                }
+            } else if (vfest.is<const char*>() || vfest.is<String>()) {
+                String t = vfest.as<String>();
+                t.replace("　", " ");
+                int colon = t.indexOf(':');
+                if (colon < 0) colon = t.indexOf('：');
+                if (colon >= 0) t = t.substring(colon + 1);
+                t.replace("，", ",");
+                t.replace("、", ",");
+                int start = 0;
+                while (start < (int)t.length()) {
+                    int comma = t.indexOf(',', start);
+                    if (comma < 0) comma = (int)t.length();
+                    String seg = strTrim(t.substring(start, comma));
+                    if (seg.length() > 0) {
+                        int dval;
+                        if (extractFestivalDays(seg, &dval)) {
+                            String name = extractNameByDigitsOrToday(seg);
+                            if (name.length() > 0 && dval <= 30) {
+                                EventItem item;
+                                item.name = name;
+                                item.days = dval;
+                                item.isBirthday = false;
+                                item.daysStr = String(dval);
+                                candidates.push_back(item);
+                            }
+                        }
+                    }
+                    start = comma + 1;
+                }
+            }
+        } else {
+            for (JsonPair kv : attrs) {
+                String k = kv.key().c_str();
+                if (k.indexOf("节日") >= 0 && k.indexOf("最近") >= 0) {
+                    JsonVariant v = kv.value();
+                    if (v.is<JsonArray>()) {
+                        JsonArray festivals = v.as<JsonArray>();
+                        for (JsonObject f : festivals) {
+                            int days = 999;
+                            if (f.containsKey("阳历天数")) days = f["阳历天数"].as<int>();
+                            else if (f.containsKey("距离天数")) days = f["距离天数"].as<int>();
+                            else if (f.containsKey("阳历天数说明")) { int t; if (extractFestivalDays(f["阳历天数说明"].as<String>(), &t)) days = t; }
+                            else if (f.containsKey("距离天数说明")) { int t; if (extractFestivalDays(f["距离天数说明"].as<String>(), &t)) days = t; }
+                            if (days <= 30) {
+                                EventItem item;
+                                item.name = f.containsKey("名称") ? f["名称"].as<String>() : "";
+                                item.days = days;
+                                item.isBirthday = false;
+                                if (f.containsKey("阳历天数说明")) item.daysStr = f["阳历天数说明"].as<String>();
+                                else item.daysStr = String(days);
+                                candidates.push_back(item);
+                            }
+                        }
+                    } else if (v.is<const char*>() || v.is<String>()) {
+                        String t = v.as<String>();
+                        t.replace("　", " ");
+                        int colon = t.indexOf(':');
+                        if (colon < 0) colon = t.indexOf('：');
+                        if (colon >= 0) t = t.substring(colon + 1);
+                        t.replace("，", ",");
+                        t.replace("、", ",");
+                        int start = 0;
+                        while (start < (int)t.length()) {
+                            int comma = t.indexOf(',', start);
+                            if (comma < 0) comma = (int)t.length();
+                            String seg = strTrim(t.substring(start, comma));
+                            if (seg.length() > 0) {
+                                int dval;
+                                if (extractFestivalDays(seg, &dval)) {
+                                    String name = extractNameByDigitsOrToday(seg);
+                                    if (name.length() > 0 && dval <= 30) {
+                                        EventItem item;
+                                        item.name = name;
+                                        item.days = dval;
+                                        item.isBirthday = false;
+                                        item.daysStr = String(dval);
+                                        candidates.push_back(item);
+                                    }
+                                }
+                            }
+                            start = comma + 1;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 额外兼容：任何属性字符串中包含“最近的节日:”的情况
+        for (JsonPair kv : attrs) {
+            JsonVariant v = kv.value();
+            if (v.is<const char*>() || v.is<String>()) {
+                String t = v.as<String>();
+                int pos = t.indexOf("最近的节日");
+                if (pos >= 0) {
+                    int colon = t.indexOf(':', pos);
+                    String s = (colon >= 0) ? t.substring(colon + 1) : t.substring(pos + String("最近的节日").length());
+                    s.replace("　", " ");
+                    s.replace("，", ",");
+                    s.replace("、", ",");
+                    int start = 0;
+                    while (start < (int)s.length()) {
+                        int comma = s.indexOf(',', start);
+                        if (comma < 0) comma = (int)s.length();
+                        String seg = strTrim(s.substring(start, comma));
+                        if (seg.length() > 0) {
+                            int dval;
+                            if (extractFestivalDays(seg, &dval)) {
+                                String name = extractNameByDigitsOrToday(seg);
+                                if (name.length() > 0 && dval <= 30) {
+                                    EventItem item;
+                                    item.name = name;
+                                    item.days = dval;
+                                    item.isBirthday = false;
+                                    item.daysStr = String(dval);
+                                    candidates.push_back(item);
+                                }
+                            }
+                        }
+                        start = comma + 1;
+                    }
+                    // 找到一次即可
+                    break;
+                }
+            }
+        }
+        
+        // Sort by days (Bubble sort for simplicity)
+        for (size_t i = 0; i < candidates.size(); i++) {
+            for (size_t j = i + 1; j < candidates.size(); j++) {
+                if (candidates[j].days < candidates[i].days) {
+                    EventItem temp = candidates[i];
+                    candidates[i] = candidates[j];
+                    candidates[j] = temp;
+                }
+            }
+        }
+        
+        // Select up to 2 items, prioritizing birthdays
+        std::vector<EventItem> finalItems;
+        std::vector<EventItem> bList, fList;
+        for (const auto& item : candidates) {
+            if (item.isBirthday) bList.push_back(item);
+            else fList.push_back(item);
+        }
+        
+        // Take up to 2 birthdays
+        for (const auto& item : bList) {
+            if (finalItems.size() < 2) {
+                finalItems.push_back(item);
+            }
+        }
+        
+        // Fill remaining with festivals
+        for (const auto& item : fList) {
+            if (finalItems.size() < 2) {
+                finalItems.push_back(item);
+            }
+        }
+        
+        // Sort finalItems by days for display
+        for (size_t i = 0; i < finalItems.size(); i++) {
+            for (size_t j = i + 1; j < finalItems.size(); j++) {
+                if (finalItems[j].days < finalItems[i].days) {
+                    EventItem temp = finalItems[i];
+                    finalItems[i] = finalItems[j];
+                    finalItems[j] = temp;
+                }
+            }
+        }
+        
+        printf("HA Events: candidates=%d final=%d\r\n", (int)candidates.size(), (int)finalItems.size());
+        for (const auto& item : finalItems) {
+            printf(" - %s %s%s天 %s\r\n",
+                item.name.c_str(),
+                item.isBirthday ? "距离" : "",
+                item.daysStr.c_str(),
+                item.isBirthday ? "(生日)" : "(节日)");
+        }
+        
+        String summary = "";
+        for (const auto& item : finalItems) {
+            if (item.days == 0) {
+                summary += item.name + " 今天  ";
+            } else {
+                summary += item.name + " 距离" + item.daysStr + "天  ";
             }
         }
         haData.birthday_summary = summary;
@@ -583,12 +1149,70 @@ bool fetchWeatherForecast() {
 }
 
 static int guessSquareIconSize(size_t bytes, int fallback) {
-    const int sizes[] = {24, 32, 40, 48, 56, 64};
+    const int sizes[] = {24, 32, 40, 48, 56, 64, 96};
     for (int s : sizes) {
         size_t wbyte = (size_t)((s + 7) / 8);
         if (wbyte * (size_t)s == bytes) return s;
     }
     return fallback;
+}
+
+static void drawMonoBitmapToPaint(const uint8_t* buf, int x, int y, int width, int height) {
+    int stride = (width + 7) / 8;
+    for (int yy = 0; yy < height; yy++) {
+        for (int xx = 0; xx < width; xx++) {
+            uint8_t b = buf[(size_t)yy * stride + xx / 8];
+            bool black = ((b & (0x80 >> (xx % 8))) == 0);
+            Paint_SetPixel(x + xx, y + yy, black ? BLACK : WHITE);
+        }
+    }
+}
+
+static bool computeDirtyRect(const UBYTE* prev, const UBYTE* curr, int widthBytes, int height,
+                             int* outX0, int* outY0, int* outX1, int* outY1) {
+    int minXByte = widthBytes;
+    int minY = height;
+    int maxXByte = -1;
+    int maxY = -1;
+    for (int y = 0; y < height; y++) {
+        const int row = y * widthBytes;
+        for (int xb = 0; xb < widthBytes; xb++) {
+            if (prev[row + xb] != curr[row + xb]) {
+                if (xb < minXByte) minXByte = xb;
+                if (xb > maxXByte) maxXByte = xb;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    if (maxXByte < 0 || maxY < 0) {
+        return false;
+    }
+    *outX0 = minXByte * 8;
+    *outY0 = minY;
+    *outX1 = (maxXByte + 1) * 8;
+    if (*outX1 > EPD_4IN2_V2_WIDTH) *outX1 = EPD_4IN2_V2_WIDTH;
+    *outY1 = maxY + 1;
+    return true;
+}
+
+static UBYTE* buildPartialRegionBuffer(const UBYTE* fullImage, int x0, int y0, int x1, int y1, int* outBytes) {
+    int widthBytes = (EPD_4IN2_V2_WIDTH + 7) / 8;
+    int x0Byte = x0 / 8;
+    int x1Byte = (x1 + 7) / 8;
+    int regionBytesPerRow = x1Byte - x0Byte;
+    int regionHeight = y1 - y0;
+    int totalBytes = regionBytesPerRow * regionHeight;
+    if (regionBytesPerRow <= 0 || regionHeight <= 0 || totalBytes <= 0) return NULL;
+    UBYTE* region = (UBYTE*)malloc((size_t)totalBytes);
+    if (!region) return NULL;
+    for (int y = 0; y < regionHeight; y++) {
+        memcpy(region + y * regionBytesPerRow,
+               fullImage + (y0 + y) * widthBytes + x0Byte,
+               (size_t)regionBytesPerRow);
+    }
+    *outBytes = totalBytes;
+    return region;
 }
 
 bool drawIconFromFS(const String& code, int x, int y, int preferredSize) {
@@ -636,7 +1260,7 @@ bool drawIconFromFS(const String& code, int x, int y, int preferredSize) {
     size_t readn = f.read(buf, need);
     f.close();
     if (readn != need) { free(buf); return false; }
-    Paint_DrawImage(buf, x, y, iconSize, iconSize);
+    drawMonoBitmapToPaint(buf, x, y, iconSize, iconSize);
     free(buf);
     return true;
 }
@@ -684,11 +1308,6 @@ void updateDisplay(float indoor_temp, int indoor_humi) {
     if (BlackImage == NULL) return;
     Paint_SelectImage(BlackImage);
     Paint_Clear(WHITE);
-    Paint_SelectImage(RedImage);
-    Paint_Clear(WHITE);
-    
-    // 切换回 Black 用于主要绘制
-    Paint_SelectImage(BlackImage);
 
     // 1. 左上角：日期区域 (黑底白字) -> 参数 (Fg=WHITE, Bg=BLACK)
     // 区域: 0,0 - 160,100
@@ -747,16 +1366,24 @@ void updateDisplay(float indoor_temp, int indoor_humi) {
     // 分割线
     Paint_DrawLine(0, 100, 400, 100, BLACK, DOT_PIXEL_1X1, LINE_STYLE_SOLID);
     
-    int tempInt = (int)indoor_temp;
-    int tempDec = (int)(fabs(indoor_temp) * 10.0f + 0.5f) % 10;
+    float tempAbs = fabs(indoor_temp);
+    int tempAbs10 = (int)(tempAbs * 10.0f + 0.5f);
+    int tempInt = tempAbs10 / 10;
+    int tempDec = tempAbs10 % 10;
+    bool tempNeg = (indoor_temp < 0.0f && tempAbs10 > 0);
     char bufInt[16];
     char bufDecDigit[4];
     snprintf(bufInt, sizeof(bufInt), "%d", tempInt);
     snprintf(bufDecDigit, sizeof(bufDecDigit), "%d", tempDec);
     Paint_DrawString_CN(10, 110, "温度", &FontCN16, BLACK, WHITE);
-    Paint_DrawString_CN(10, 132, bufInt, &FontCN24_Num, BLACK, WHITE);
+    int xTemp = 10;
+    if (tempNeg) {
+        Paint_DrawString_CN(xTemp, 132, "-", &FontCN24_Num, BLACK, WHITE);
+        xTemp += 16;
+    }
+    Paint_DrawString_CN(xTemp, 132, bufInt, &FontCN24_Num, BLACK, WHITE);
     int intLen = strlen(bufInt);
-    int xAfterInt = 10 + 16 * intLen;
+    int xAfterInt = xTemp + 16 * intLen;
     Paint_DrawString_CN(xAfterInt, 136, ".", &FontCN16, BLACK, WHITE);
     int xDec = xAfterInt + 16;
     Paint_DrawString_CN(xDec, 132, bufDecDigit, &FontCN24_Num, BLACK, WHITE);
@@ -771,6 +1398,33 @@ void updateDisplay(float indoor_temp, int indoor_humi) {
     Paint_DrawLine(160, 100, 160, 270, BLACK, DOT_PIXEL_1X1, LINE_STYLE_SOLID);
     Paint_DrawLine(0, 100, 400, 100, BLACK, DOT_PIXEL_1X1, LINE_STYLE_SOLID);
     
+    String iconCode;
+    bool night = false;
+    if (hasTime) {
+        if (timeinfo.tm_hour >= 23 || timeinfo.tm_hour < 6 || (timeinfo.tm_hour == 6 && timeinfo.tm_min < 30)) {
+            night = true;
+        }
+    }
+    bool precip = false;
+    if (currentKw.text.length() > 0) {
+        String tt = currentKw.text;
+        if (tt.indexOf("雨") >= 0 || tt.indexOf("雪") >= 0 || tt.indexOf("雹") >= 0) {
+            precip = true;
+        }
+    }
+    if (night) {
+        iconCode = (toggleIcon == 1 ? String("z1") : String("z2"));
+    } else {
+        if (precip) {
+            iconCode = "y1";
+        } else {
+            iconCode = (toggleIcon == 1 ? String("1") : String("2"));
+        }
+    }
+    int iconX = 168 + 64;
+    int iconY = 185;
+    bool iconOk = drawIconFromFS(iconCode, iconX, iconY, 96);
+    printf("Icon %s draw %s at (%d,%d)\r\n", iconCode.c_str(), iconOk ? "OK" : "FAIL", iconX, iconY);
     int fy = 110;
     int fx = 170;
     // 表头
@@ -793,6 +1447,7 @@ void updateDisplay(float indoor_temp, int indoor_humi) {
         // 文字
         Paint_DrawString_CN(fx + i*75, fy + 80, f.textDay.c_str(), &FontCN16, BLACK, WHITE);
     }
+
 
     // 4. 底部：WiFi 状态与生日信息 (0,270 - 400,300)
     Paint_DrawLine(0, 270, 400, 270, BLACK, DOT_PIXEL_1X1, LINE_STYLE_SOLID);
@@ -820,13 +1475,75 @@ void updateDisplay(float indoor_temp, int indoor_humi) {
         Paint_DrawString_CN(5, 275, "无生日信息", &FontCN16, BLACK, WHITE);
     }
 
-    EPD_GDEH042Z96_Display(BlackImage, RedImage);
+}
+
+static void refreshEpdFrame(float indoor_temp, int indoor_humi, bool forceFullRefresh) {
+    unsigned long t0 = millis();
+    updateDisplay(indoor_temp, indoor_humi);
+    unsigned long tDraw = millis();
+    int widthBytes = (EPD_4IN2_V2_WIDTH + 7) / 8;
+    bool doFullRefresh = forceFullRefresh || !PrevBlackImage;
+
+    bool hasDirtyRect = PrevBlackImage && (memcmp(PrevBlackImage, BlackImage, (size_t)widthBytes * EPD_4IN2_V2_HEIGHT) != 0);
+    if (!doFullRefresh && !hasDirtyRect) {
+        printf("EPD skip: frame unchanged\r\n");
+        lastEpdRefreshMs = millis();
+        return;
+    }
+
+    unsigned long tInit = millis();
+    unsigned long tDisplay = tInit;
+    if (doFullRefresh) {
+        printf("FAST begin\r\n");
+        SSD1680_Native_InitBWFast();
+        tInit = millis();
+        SSD1680_Native_DisplayBWFast(BlackImage);
+        tDisplay = millis();
+        printf("FAST end draw=%lu init=%lu display=%lu total=%lu\r\n",
+               tDraw - t0, tInit - tDraw, tDisplay - tInit, tDisplay - t0);
+    } else {
+        printf("SOFT begin\r\n");
+        SSD1680_Native_DisplayBWSoft(BlackImage);
+        tDisplay = millis();
+        printf("SOFT end draw=%lu display=%lu total=%lu\r\n",
+               tDraw - t0, tDisplay - tInit, tDisplay - t0);
+    }
+
+    memcpy(PrevBlackImage, BlackImage, (size_t)widthBytes * EPD_4IN2_V2_HEIGHT);
+    lastEpdRefreshMs = millis();
 }
 
 void setup() {
-    printf("EPD Start\r\n");
+    printf("EPD Start, panel=SSD1680 native BW fast test\r\n");
     delay(1000);
     DEV_Module_Init();
+
+    printf("e-Paper SSD1680 native init...\r\n");
+    SSD1680_Native_InitBWFast();
+    DEV_Delay_ms(500);
+    epdPanelInitialized = true;
+
+    UWORD Imagesize = ((EPD_4IN2_V2_WIDTH % 8 == 0)? (EPD_4IN2_V2_WIDTH / 8 ): (EPD_4IN2_V2_WIDTH / 8 + 1)) * EPD_4IN2_V2_HEIGHT;
+    BlackImage = (UBYTE *)malloc(Imagesize);
+    PrevBlackImage = (UBYTE *)malloc(Imagesize);
+    if (BlackImage == NULL) {
+        printf("Failed to apply for black memory...\r\n");
+        while (1) {
+            delay(1000);
+        }
+    }
+    if (PrevBlackImage == NULL) {
+        printf("Failed to apply for prev black memory...\r\n");
+        while (1) {
+            delay(1000);
+        }
+    }
+    memset(PrevBlackImage, 0xFF, Imagesize);
+    printf("Paint_NewImage BW\r\n");
+    Paint_NewImage(BlackImage, EPD_4IN2_V2_WIDTH, EPD_4IN2_V2_HEIGHT, 0, WHITE);
+    Paint_SetMirroring(MIRROR_HORIZONTAL);
+    Paint_SetScale(2);
+
     loadConfig();
     mqttClient.setServer(CFG.mqtt_host.c_str(), CFG.mqtt_port);
     connectWiFi();
@@ -835,18 +1552,15 @@ void setup() {
         configTime(8 * 3600, 0, "ntp.aliyun.com");
         mqttEnsureConnected(true);
         setupOTA();
+        mqttPublishButtonEvent("none", true);
+        printf("Button boot reset: none\r\n");
     }
     
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-    EPD_GDEH042Z96_Init();
-    EPD_GDEH042Z96_Clear();
-    
-    // Allocate Memory
-    UWORD Imagesize = ((EPD_GDEH042Z96_WIDTH % 8 == 0)? (EPD_GDEH042Z96_WIDTH / 8 ): (EPD_GDEH042Z96_WIDTH / 8 + 1)) * EPD_GDEH042Z96_HEIGHT;
-    BlackImage = (UBYTE *)malloc(Imagesize);
-    RedImage = (UBYTE *)malloc(Imagesize);
-    Paint_NewImage(BlackImage, EPD_GDEH042Z96_WIDTH, EPD_GDEH042Z96_HEIGHT, 0, WHITE);
-    Paint_NewImage(RedImage, EPD_GDEH042Z96_WIDTH, EPD_GDEH042Z96_HEIGHT, 0, WHITE);
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
+    btnQueue = xQueueCreate(64, sizeof(BtnEdge));
+    attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), onButtonChange, CHANGE);
+    xTaskCreatePinnedToCore(ButtonTask, "ButtonTask", 4096, NULL, 3, NULL, 0);
     
     // Initial Fetch
     fetchHAData();
@@ -855,9 +1569,8 @@ void setup() {
     
     float t; int h;
     readSensor(&t, &h);
-    updateDisplay(t, h);
-    
-    EPD_GDEH042Z96_Sleep();
+    refreshEpdFrame(t, h, true);
+    mqttEnsureConnected(true);
 }
 
 void loop() {
@@ -874,22 +1587,23 @@ void loop() {
     }
     mqttEnsureConnected();
     mqttClient.loop();
+    if (btnEventResetPending && millis() >= btnEventResetAtMs) {
+        btnEventResetPending = false;
+    }
     
     float t; int h;
-    if (lastSensorSampleMs == 0 || now - lastSensorSampleMs >= SENSOR_SAMPLE_INTERVAL_MS) {
-        if (readSensor(&t, &h)) {
-            if (lastSensorSampleMs > 0 && lastSensorTemp > -100.0f) {
-                unsigned long dt = now - lastSensorSampleMs;
-                indoorTempWeightedSumMs += (double)dt * lastSensorTemp;
-                indoorHumiWeightedSumMs += (double)dt * (double)lastSensorHumi;
-                indoorWeightTotalMs += (double)dt;
-            }
-            lastSensorSampleMs = now;
-            lastSensorTemp = t;
-            lastSensorHumi = h;
-            realtime_indoor_temp = t;
-            realtime_indoor_humi = h;
+    if (readSensor(&t, &h)) {
+        if (lastSensorSampleMs > 0 && lastSensorTemp > -100.0f) {
+            unsigned long dt = now - lastSensorSampleMs;
+            indoorTempWeightedSumMs += (double)dt * lastSensorTemp;
+            indoorHumiWeightedSumMs += (double)dt * (double)lastSensorHumi;
+            indoorWeightTotalMs += (double)dt;
         }
+        lastSensorSampleMs = now;
+        lastSensorTemp = t;
+        lastSensorHumi = h;
+        realtime_indoor_temp = t;
+        realtime_indoor_humi = h;
     }
     
     if (now - lastMqttPublishMs >= 30000) {
@@ -937,6 +1651,8 @@ void loop() {
         if (curMin != lastDisplayMinute) {
             needDisplayUpdate = true;
             lastDisplayMinute = curMin;
+            lastMinuteTickMs = now;
+            printf("Minute change refresh: %02d:%02d\r\n", timeinfo.tm_hour, timeinfo.tm_min);
         }
         if (timeinfo.tm_hour == 0 && timeinfo.tm_min == 0 && lastNtpSyncYday != timeinfo.tm_yday) {
             configTime(8 * 3600, 0, "ntp.aliyun.com");
@@ -946,7 +1662,11 @@ void loop() {
             fetchHAData();
             lastHaUpdateYday = timeinfo.tm_yday;
         }
+    } else {
+        // 取消 60s 强制刷新，避免影响按键程序
     }
+
+    // 按键事件不再触发屏幕刷新
 
     if (last_indoor_temp < -900.0f) {
         last_indoor_temp = realtime_indoor_temp;
@@ -960,10 +1680,11 @@ void loop() {
     }
 
     if (needDisplayUpdate) {
-        DEV_Module_Init();
-        EPD_GDEH042Z96_Init();
-        updateDisplay(realtime_indoor_temp, realtime_indoor_humi);
-        EPD_GDEH042Z96_Sleep();
+        toggleIcon = (toggleIcon == 1 ? 2 : 1);
+        refreshInProgress = true;
+        refreshEpdFrame(realtime_indoor_temp, realtime_indoor_humi, false);
+        refreshInProgress = false;
+        mqttEnsureConnected(true);
         last_indoor_temp = realtime_indoor_temp;
         last_indoor_humi = realtime_indoor_humi;
     }

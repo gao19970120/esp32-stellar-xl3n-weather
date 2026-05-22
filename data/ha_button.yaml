@@ -1,0 +1,6 @@
+mqtt:
+  sensor:
+    - name: "Epaper Button Event"
+      unique_id: "esp32_epaper_button_event"
+      state_topic: "home/esp32_epaper/button_event"
+      icon: mdi:gesture-tap
